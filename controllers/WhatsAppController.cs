@@ -15,8 +15,7 @@ public sealed class WhatsAppController(
     private static readonly SemaphoreSlim ConversationGate = new(1);
     private static readonly Option[] DemoOptions =
     [
-        new("5", "😄 Excelente"), new("4", "🙂 Bueno"), new("3", "😐 Regular"),
-        new("2", "🙁 Malo"), new("1", "😠 Muy malo")
+        new("4", "🙂 Bueno"), new("3", "😐 Regular"), new("2", "🙁 Malo")
     ];
     private static readonly Question[] DemoQuestions =
     [
@@ -93,7 +92,8 @@ public sealed class WhatsAppController(
         var text = message.TryGetProperty("text", out var body) && body.TryGetProperty("body", out var content)
             ? content.GetString()?.Trim() : null;
         var selectedRow = message.TryGetProperty("interactive", out var interactive) &&
-            interactive.TryGetProperty("list_reply", out var reply) && reply.TryGetProperty("id", out var row)
+            (interactive.TryGetProperty("button_reply", out var reply) ||
+             interactive.TryGetProperty("list_reply", out reply)) && reply.TryGetProperty("id", out var row)
             ? row.GetString() : null;
         if (string.IsNullOrWhiteSpace(text) && selectedRow is null)
             return;
@@ -254,10 +254,10 @@ public sealed class WhatsAppController(
     {
         var index = session.Answers.Length;
         var question = session.Questions[index];
-        var rows = question.Opciones.Select(option => new
+        var buttons = question.Opciones.Select(option => new
         {
-            id = $"{question.Id}:{option.Id}",
-            title = option.Texto
+            type = "reply",
+            reply = new { id = $"{question.Id}:{option.Id}", title = option.Texto }
         }).ToArray();
 
         return Send(new
@@ -265,14 +265,10 @@ public sealed class WhatsAppController(
             messaging_product = "whatsapp", to = recipient, type = "interactive",
             interactive = new
             {
-                type = "list",
+                type = "button",
                 header = new { type = "text", text = "Countrybreak · Demo" },
                 body = new { text = $"Pregunta {index + 1} de {session.Questions.Length}\n{question.Texto}" },
-                action = new
-                {
-                    button = "Elegir respuesta",
-                    sections = new[] { new { title = "Califica el servicio", rows } }
-                }
+                action = new { buttons }
             }
         }, cancellationToken);
     }
