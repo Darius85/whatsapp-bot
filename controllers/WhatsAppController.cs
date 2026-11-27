@@ -105,7 +105,12 @@ public sealed class WhatsAppController(
             if (cache.TryGetValue(processedKey, out _))
                 return;
 
-            await Reply(from, text ?? "", selectedRow, cancellationToken);
+            // Mexican webhooks can include the legacy mobile prefix, while the test
+            // recipient is registered in E.164 without that digit.
+            var recipient = from.Length == 13 && from.StartsWith("521", StringComparison.Ordinal)
+                ? "52" + from[3..]
+                : from;
+            await Reply(recipient, text ?? "", selectedRow, cancellationToken);
             cache.Set(processedKey, true, TimeSpan.FromHours(24));
         }
         finally
