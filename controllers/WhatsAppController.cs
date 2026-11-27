@@ -278,6 +278,28 @@ public sealed class WhatsAppController(
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         using var result = await client.PostAsJsonAsync($"https://graph.facebook.com/v25.0/{phoneId}/messages",
             payload, cancellationToken);
+        if (!result.IsSuccessStatusCode)
+        {
+            try
+            {
+                var response = await result.Content.ReadFromJsonAsync<JsonElement>(cancellationToken);
+                if (response.TryGetProperty("error", out var error))
+                {
+                    int? code = error.TryGetProperty("code", out var codeValue) &&
+                        codeValue.ValueKind == JsonValueKind.Number && codeValue.TryGetInt32(out var parsedCode)
+                        ? parsedCode : null;
+                    int? subcode = error.TryGetProperty("error_subcode", out var subcodeValue) &&
+                        subcodeValue.ValueKind == JsonValueKind.Number && subcodeValue.TryGetInt32(out var parsedSubcode)
+                        ? parsedSubcode : null;
+                    log.LogWarning("WhatsApp rejected the request. HTTP {Status}, Meta code {Code}, subcode {Subcode}",
+                        (int)result.StatusCode, code, subcode);
+                }
+            }
+            catch (JsonException)
+            {
+                log.LogWarning("WhatsApp returned a non-JSON error. HTTP {Status}", (int)result.StatusCode);
+            }
+        }
         result.EnsureSuccessStatusCode();
     }
 
