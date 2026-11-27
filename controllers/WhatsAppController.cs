@@ -40,11 +40,15 @@ public sealed class WhatsAppController(
     [HttpPost]
     public async Task<IActionResult> ReceiveMessage(CancellationToken cancellationToken)
     {
+        log.LogInformation("WhatsApp webhook received");
         using var body = new MemoryStream();
         await Request.Body.CopyToAsync(body, cancellationToken);
         var payload = body.ToArray();
         if (!ValidSignature(payload))
+        {
+            log.LogWarning("WhatsApp webhook rejected: signature missing or invalid, or app secret not configured");
             return Unauthorized();
+        }
 
         try
         {
@@ -76,10 +80,15 @@ public sealed class WhatsAppController(
     {
         if (!message.TryGetProperty("from", out var sender) ||
             sender.GetString() is not { Length: > 0 } from ||
-            from != config["COUNTRYBREAK_TEST_NUMBER"] ||
             !message.TryGetProperty("id", out var identifier) ||
             identifier.GetString() is not { Length: > 0 } messageId)
             return;
+
+        if (from != config["COUNTRYBREAK_TEST_NUMBER"])
+        {
+            log.LogInformation("WhatsApp message ignored: sender does not match configured test number");
+            return;
+        }
 
         var text = message.TryGetProperty("text", out var body) && body.TryGetProperty("body", out var content)
             ? content.GetString()?.Trim() : null;
