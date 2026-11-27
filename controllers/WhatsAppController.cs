@@ -13,15 +13,12 @@ public sealed class WhatsAppController(
     IConfiguration config, IHttpClientFactory clients, IMemoryCache cache, ILogger<WhatsAppController> log) : ControllerBase
 {
     private static readonly SemaphoreSlim ConversationGate = new(1);
-    private static readonly Option[] DemoOptions =
+    private const string MenuImage = "https://whatsapp-bot-4wyj.onrender.com/assets/countrybreak-menu.png";
+    private static readonly Package[] Packages =
     [
-        new("4", "🙂 Bueno"), new("3", "😐 Regular"), new("2", "🙁 Malo")
-    ];
-    private static readonly Question[] DemoQuestions =
-    [
-        new("atencion", "¿Cómo calificarías la atención del personal?", DemoOptions),
-        new("espera", "¿Qué te pareció el tiempo de espera de tu pedido?", DemoOptions),
-        new("servicio", "¿Cómo calificarías el servicio en general?", DemoOptions)
+        new("clasico", "Combo Cl\u00E1sico", "1 hamburguesa cl\u00E1sica, papas y refresco"),
+        new("doble", "Combo Doble", "1 hamburguesa doble, papas y refresco"),
+        new("duo", "Paquete D\u00FAo", "2 hamburguesas cl\u00E1sicas, 2 papas y 2 refrescos")
     ];
 
     [HttpGet]
@@ -119,158 +116,94 @@ public sealed class WhatsAppController(
         }
     }
 
-    private async Task Reply(string from, string text, string? selectedRow, CancellationToken cancellationToken)
+    private async Task Reply(string from, string text, string? selectedButton, CancellationToken cancellationToken)
     {
-        var sessionKey = "countrybreak:survey:" + from;
-        var start = text.Equals("hola", StringComparison.OrdinalIgnoreCase) ||
-                    text.Equals("countrybreak", StringComparison.OrdinalIgnoreCase);
-        if (text.Equals("cancelar", StringComparison.OrdinalIgnoreCase))
+        var sessionKey = "countrybreak:order:" + from;
+        if (text.Equals("cancelar", StringComparison.OrdinalIgnoreCase) || selectedButton == "pedido:cancelar")
         {
-            await SendText(from, "Encuesta cancelada. Escribe hola para empezar de nuevo.", cancellationToken);
+            await SendText(from, "Pedido de prueba cancelado. Escribe hola para comenzar otro.", cancellationToken);
             cache.Remove(sessionKey);
             return;
         }
 
-        if (start || !cache.TryGetValue<Conversation>(sessionKey, out var session) || session is null)
+        if (text.Equals("hola", StringComparison.OrdinalIgnoreCase) ||
+            text.Equals("menu", StringComparison.OrdinalIgnoreCase) ||
+            text.Equals("men\u00FA", StringComparison.OrdinalIgnoreCase) ||
+            !cache.TryGetValue<Order>(sessionKey, out var order) || order is null)
         {
-            if (!TryGetSurveyUrl(out var surveyUrl))
-            {
-                session = new Conversation(null, DemoQuestions, false, false, []);
-                await SendDemoQuestion(from, session, cancellationToken);
-                cache.Set(sessionKey, session, TimeSpan.FromMinutes(30));
-                return;
-            }
-
-            using var client = clients.CreateClient();
-            var survey = await client.GetFromJsonAsync<Survey>(surveyUrl, cancellationToken);
-            if (survey?.Preguntas is not { Length: > 0 } questions ||
-                questions.Any(q => q.Opciones is not { Length: > 0 }) ||
-                survey.Campos?.Any(f => f.Obligatorio && f.Nombre != "comentarios") == true)
-            {
-                await SendText(from, "Esta encuesta no se puede contestar por el chat de prueba.", cancellationToken);
-                return;
-            }
-
-            session = new Conversation(surveyUrl, questions,
-                survey.Campos?.Any(f => f.Nombre == "comentarios") == true,
-                survey.Campos?.Any(f => f.Nombre == "comentarios" && f.Obligatorio) == true, []);
-            await SendText(from, "Demo de opiniones de GreenBird para Countrybreak.\n\n" + Prompt(session), cancellationToken);
-            cache.Set(sessionKey, session, TimeSpan.FromMinutes(30));
+            await SendMenu(from, cancellationToken);
+            cache.Set(sessionKey, new Order(), TimeSpan.FromMinutes(30));
             return;
         }
 
-        if (session.Url is null)
+        if (order.Package is null)
         {
-            var question = session.Questions[session.Answers.Length];
-            var selected = question.Opciones.FirstOrDefault(option => selectedRow == $"{question.Id}:{option.Id}");
-            if (selected is null)
+            var package = Packages.FirstOrDefault(item => selectedButton == "paquete:" + item.Id);
+            if (package is null)
             {
-                await SendDemoQuestion(from, session, cancellationToken);
+                await SendMenu(from, cancellationToken);
                 return;
             }
 
-            session = session with { Answers = [..session.Answers, selected.Id] };
-            if (session.Answers.Length == session.Questions.Length)
-            {
-                await SendText(from, "¡Gracias por contestar la demo de Countrybreak! Escribe hola para volver a empezar.", cancellationToken);
-                cache.Remove(sessionKey);
-                return;
-            }
-
-            await SendDemoQuestion(from, session, cancellationToken);
-            cache.Set(sessionKey, session, TimeSpan.FromMinutes(30));
+            await SendText(from, $"Elegiste {package.Name}. \u00BFCu\u00E1ntos paquetes quieres? Escribe un n\u00FAmero del 1 al 10.", cancellationToken);
+            cache.Set(sessionKey, new Order(package), TimeSpan.FromMinutes(30));
             return;
         }
 
-        if (session.Answers.Length < session.Questions.Length)
+        if (order.Quantity == 0)
         {
-            var question = session.Questions[session.Answers.Length];
-            if (!int.TryParse(text, out var choice) || choice < 1 || choice > question.Opciones.Length)
+            if (!int.TryParse(text, out var quantity) || quantity is < 1 or > 10)
             {
-                await SendText(from, "Responde con uno de los números de la lista.\n\n" + Prompt(session), cancellationToken);
+                await SendText(from, "Escribe una cantidad del 1 al 10.", cancellationToken);
                 return;
             }
 
-            session = session with { Answers = [..session.Answers, question.Opciones[choice - 1].Id] };
-            if (session.Answers.Length < session.Questions.Length || session.HasComments)
-            {
-                await SendText(from, Prompt(session), cancellationToken);
-                cache.Set(sessionKey, session, TimeSpan.FromMinutes(30));
-                return;
-            }
-        }
-
-        var comment = session.HasComments && !text.Equals("omitir", StringComparison.OrdinalIgnoreCase) ? text : null;
-        if ((session.RequiresComments && comment is null) || comment?.Length > 500)
-        {
-            await SendText(from, "Escribe un comentario de hasta 500 caracteres.", cancellationToken);
+            order = order with { Quantity = quantity };
+            await SendSummary(from, order, cancellationToken);
+            cache.Set(sessionKey, order, TimeSpan.FromMinutes(30));
             return;
         }
 
-        var selections = session.Questions.Select((question, index) => (question.Id, Option: session.Answers[index]))
-            .ToDictionary(answer => answer.Id, answer => answer.Option);
-        using var submissionClient = clients.CreateClient();
-        using var response = await submissionClient.PostAsJsonAsync(session.Url,
-            new { selecciones = selections, comentarios = comment }, cancellationToken);
-        response.EnsureSuccessStatusCode();
+        if (selectedButton != "pedido:confirmar")
+        {
+            await SendSummary(from, order, cancellationToken);
+            return;
+        }
+
+        await SendText(from, $"\u00A1Listo! Simulaste un pedido de {order.Quantity} \u00D7 {order.Package.Name}. " +
+            "Esta demo no env\u00EDa pedidos al restaurante ni realiza cobros. Escribe hola para probar de nuevo.", cancellationToken);
         cache.Remove(sessionKey);
-        try
-        {
-            await SendText(from, "Gracias. Tu opinión de prueba quedó registrada en GreenBird.", cancellationToken);
-        }
-        catch (HttpRequestException error)
-        {
-            log.LogWarning("Opinion saved; confirmation failed. HTTP status: {Status}", error.StatusCode);
-        }
     }
 
-    private bool TryGetSurveyUrl(out Uri url)
+    private Task SendMenu(string recipient, CancellationToken cancellationToken) => SendButtons(recipient,
+        "Countrybreak \u00B7 Men\u00FA de demostraci\u00F3n\n\n" +
+        string.Join("\n", Packages.Select(package => $"{package.Name}: {package.Description}")) +
+        "\n\n\u00BFQu\u00E9 paquete quieres ordenar?",
+        Packages.Select(package => ("paquete:" + package.Id, package.Name)), MenuImage, cancellationToken);
+
+    private Task SendSummary(string recipient, Order order, CancellationToken cancellationToken) =>
+        SendButtons(recipient, $"Tu pedido de prueba: {order.Quantity} \u00D7 {order.Package!.Name}. \u00BFQuieres confirmarlo?",
+            [("pedido:confirmar", "Confirmar"), ("pedido:cancelar", "Cancelar")], null, cancellationToken);
+
+    private Task SendButtons(string recipient, string text, IEnumerable<(string Id, string Title)> choices,
+        string? imageUrl, CancellationToken cancellationToken)
     {
-        if (Uri.TryCreate(config["GREENBIRD_BASE_URL"], UriKind.Absolute, out var root) &&
-            root.Scheme == Uri.UriSchemeHttps &&
-            Guid.TryParse(config["GREENBIRD_COUNTRYBREAK_SURVEY_ID"], out var surveyId))
-        {
-            url = new Uri(root, $"/api/encuestas/{surveyId}");
-            return true;
-        }
-
-        url = null!;
-        return false;
-    }
-
-    private static string Prompt(Conversation session)
-    {
-        var index = session.Answers.Length;
-        if (index == session.Questions.Length)
-            return session.RequiresComments ? "Cuéntanos qué podemos mejorar." :
-                "Cuéntanos qué podemos mejorar o escribe omitir.";
-
-        var question = session.Questions[index];
-        var options = question.Opciones.Select((option, i) => $"{i + 1}. {option.Texto}");
-        return question.Texto + "\n" + string.Join("\n", options);
-    }
-
-    private Task SendDemoQuestion(string recipient, Conversation session, CancellationToken cancellationToken)
-    {
-        var index = session.Answers.Length;
-        var question = session.Questions[index];
-        var buttons = question.Opciones.Select(option => new
+        var buttons = choices.Select(choice => new
         {
             type = "reply",
-            reply = new { id = $"{question.Id}:{option.Id}", title = option.Texto }
+            reply = new { id = choice.Id, title = choice.Title }
         }).ToArray();
-
-        return Send(new
+        var interactive = new Dictionary<string, object>
         {
-            messaging_product = "whatsapp", to = recipient, type = "interactive",
-            interactive = new
-            {
-                type = "button",
-                header = new { type = "text", text = "Countrybreak · Demo" },
-                body = new { text = $"Pregunta {index + 1} de {session.Questions.Length}\n{question.Texto}" },
-                action = new { buttons }
-            }
-        }, cancellationToken);
+            ["type"] = "button",
+            ["body"] = new { text },
+            ["action"] = new { buttons }
+        };
+        if (imageUrl is not null)
+            interactive["header"] = new { type = "image", image = new { link = imageUrl } };
+
+        return Send(new { messaging_product = "whatsapp", to = recipient, type = "interactive", interactive },
+            cancellationToken);
     }
 
     private Task SendText(string recipient, string text, CancellationToken cancellationToken) =>
@@ -336,9 +269,6 @@ public sealed class WhatsAppController(
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var array) &&
         array.ValueKind == JsonValueKind.Array ? array.EnumerateArray() : [];
 
-    private sealed record Survey(Question[] Preguntas, Field[]? Campos);
-    private sealed record Question(string Id, string Texto, Option[] Opciones);
-    private sealed record Option(string Id, string Texto);
-    private sealed record Field(string Nombre, bool Obligatorio);
-    private sealed record Conversation(Uri? Url, Question[] Questions, bool HasComments, bool RequiresComments, string[] Answers);
+    private sealed record Package(string Id, string Name, string Description);
+    private sealed record Order(Package? Package = null, int Quantity = 0);
 }
