@@ -1,556 +1,312 @@
-using Microsoft.AspNetCore.Mvc;
-using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
+﻿using System.Net.Http.Headers;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Caching.Memory;
 
-namespace WhatsAppBotApi.Controllers
+namespace WhatsAppBotApi.Controllers;
+
+[ApiController]
+[Route("api/whatsapp")]
+public sealed class WhatsAppController(
+    IConfiguration config, IHttpClientFactory clients, IMemoryCache cache, ILogger<WhatsAppController> log) : ControllerBase
 {
-    [ApiController]
-    [Route("api/whatsapp")]
-    public class WhatsAppController : ControllerBase
+    private static readonly SemaphoreSlim ConversationGate = new(1);
+    private static readonly Option[] DemoOptions =
+    [
+        new("5", "😄 Excelente"), new("4", "🙂 Bueno"), new("3", "😐 Regular"),
+        new("2", "🙁 Malo"), new("1", "😠 Muy malo")
+    ];
+    private static readonly Question[] DemoQuestions =
+    [
+        new("atencion", "¿Cómo calificarías la atención del personal?", DemoOptions),
+        new("espera", "¿Qué te pareció el tiempo de espera de tu pedido?", DemoOptions),
+        new("servicio", "¿Cómo calificarías el servicio en general?", DemoOptions)
+    ];
+
+    [HttpGet]
+    public IActionResult Verify(
+        [FromQuery(Name = "hub.mode")] string mode,
+        [FromQuery(Name = "hub.verify_token")] string token,
+        [FromQuery(Name = "hub.challenge")] string challenge)
     {
-        private readonly string VERIFY_TOKEN =
-            Environment.GetEnvironmentVariable("WHATSAPP_VERIFY_TOKEN")
-            ?? "token_chatbot_dario";
+        var expected = config["WHATSAPP_VERIFY_TOKEN"];
+        return mode == "subscribe" && !string.IsNullOrWhiteSpace(expected) && token == expected
+            ? Content(challenge, "text/plain")
+            : Unauthorized();
+    }
 
-        private readonly string ACCESS_TOKEN =
-            Environment.GetEnvironmentVariable("WHATSAPP_TOKEN")
-            ?? "";
-
-        private readonly string PHONE_NUMBER_ID =
-            Environment.GetEnvironmentVariable("WHATSAPP_PHONE_NUMBER_ID")
-            ?? "1210618685459002";
-
-        private readonly string WELCOME_IMAGE_URL =
-            Environment.GetEnvironmentVariable("WHATSAPP_WELCOME_IMAGE_URL")
-            ?? "https://autotyre.com.mx/assets/auto-tyre-welcome.jpg";
-
-        private readonly string ADVISOR_WHATSAPP_NUMBER =
-            Environment.GetEnvironmentVariable("WHATSAPP_ADVISOR_NUMBER")
-            ?? "525579640165";
-
-        private const string GRAPH_VERSION = "v25.0";
-
-        // =========================================
-        // VERIFICACIÓN DEL WEBHOOK DE META
-        // GET /api/whatsapp
-        // =========================================
-        [HttpGet]
-        public IActionResult Verify(
-            [FromQuery(Name = "hub.mode")] string mode,
-            [FromQuery(Name = "hub.verify_token")] string token,
-            [FromQuery(Name = "hub.challenge")] string challenge)
-        {
-            if (mode == "subscribe" && token == VERIFY_TOKEN)
-            {
-                Console.WriteLine("Webhook verificado correctamente.");
-                return Ok(challenge);
-            }
-
-            Console.WriteLine("Intento de verificación no autorizado.");
+    [HttpPost]
+    public async Task<IActionResult> ReceiveMessage(CancellationToken cancellationToken)
+    {
+        using var body = new MemoryStream();
+        await Request.Body.CopyToAsync(body, cancellationToken);
+        var payload = body.ToArray();
+        if (!ValidSignature(payload))
             return Unauthorized();
-        }
 
-        // =========================================
-        // RECEPCIÓN DE MENSAJES DE WHATSAPP
-        // POST /api/whatsapp
-        // =========================================
-        [HttpPost]
-        public async Task<IActionResult> ReceiveMessage()
+        try
         {
-            using var reader = new StreamReader(Request.Body);
-            var body = await reader.ReadToEndAsync();
-
-            Console.WriteLine("========== WEBHOOK BODY ==========");
-            Console.WriteLine(body);
-            Console.WriteLine("==================================");
-
-            try
+            using var document = JsonDocument.Parse(payload);
+            foreach (var entry in ArrayProperty(document.RootElement, "entry"))
+            foreach (var change in ArrayProperty(entry, "changes"))
             {
-                var json = JObject.Parse(body);
+                if (!change.TryGetProperty("value", out var value))
+                    continue;
 
-                var messageNode =
-                    json["entry"]?[0]?["changes"]?[0]?["value"]?["messages"]?[0];
-
-                if (messageNode == null)
-                    return Ok();
-
-                var from = messageNode["from"]?.ToString();
-
-                if (string.IsNullOrWhiteSpace(from))
-                    return Ok();
-
-                var messageType = messageNode["type"]?.ToString();
-
-                var textMessage =
-                    messageNode["text"]?["body"]?.ToString();
-
-                var listReplyId =
-                    messageNode["interactive"]?["list_reply"]?["id"]?.ToString();
-
-                var buttonReplyId =
-                    messageNode["interactive"]?["button_reply"]?["id"]?.ToString();
-
-                var selectedId =
-                    !string.IsNullOrWhiteSpace(listReplyId)
-                        ? listReplyId
-                        : buttonReplyId;
-
-                var message =
-                    !string.IsNullOrWhiteSpace(selectedId)
-                        ? selectedId.Trim().ToLower()
-                        : textMessage?.Trim().ToLower();
-
-                Console.WriteLine($"From: {from}");
-                Console.WriteLine($"Type: {messageType}");
-                Console.WriteLine($"Message: {message}");
-
-                await MarkMessageAsRead(messageNode["id"]?.ToString());
-
-                if (string.IsNullOrWhiteSpace(message))
-                    return Ok();
-
-                // =========================================
-                // MENÚ PRINCIPAL
-                // =========================================
-                if (IsMenuIntent(message))
-                {
-                    await SendWelcomeMessage(from);
-                    await Task.Delay(700);
-                    await SendMainMenuButtons(from);
-                }
-
-                // =========================================
-                // COTIZAR
-                // =========================================
-                else if (message == "cotizar" ||
-                         message == "comprar_llantas" ||
-                         message.Contains("cotizar") ||
-                         message.Contains("comprar") ||
-                         message.Contains("llanta") ||
-                         message.Contains("llantas") ||
-                         message.Contains("precio") ||
-                         message.Contains("precios"))
-                {
-                    await SendTireQuoteMenu(from);
-                }
-
-                // =========================================
-                // MEDIDA DE LLANTA
-                // =========================================
-                else if (LooksLikeTireSize(message))
-                {
-                    await SendTireSizeResponse(from, message);
-                }
-
-                // =========================================
-                // AUXILIO VIAL
-                // =========================================
-                else if (message == "auxilio_vial" ||
-                         message.Contains("auxilio") ||
-                         message.Contains("asistencia") ||
-                         message.Contains("vial") ||
-                         message.Contains("ponchada") ||
-                         message.Contains("ponchado") ||
-                         message.Contains("emergencia"))
-                {
-                    await SendRoadAssistanceMessage(from);
-                }
-
-                // =========================================
-                // ASESOR
-                // =========================================
-                else if (message == "asesor" ||
-                         message == "contactar_asesor" ||
-                         message.Contains("asesor") ||
-                         message.Contains("humano") ||
-                         message.Contains("persona") ||
-                         message.Contains("agente"))
-                {
-                    await SendAdvisorCtaMessage(from);
-                }
-
-                // =========================================
-                // HORARIOS
-                // =========================================
-                else if (message.Contains("horario") ||
-                         message.Contains("abierto") ||
-                         message.Contains("cerrado"))
-                {
-                    await SendTextMessage(
-                        from,
-                        "🕘 *Horarios de atención Auto Tyre*\n\n" +
-                        "📞 *Call Center:*\n" +
-                        "Lunes a viernes: 8:00 am - 7:00 pm\n" +
-                        "Sábado: 8:00 am - 3:00 pm\n\n" +
-                        "Para atención personalizada, selecciona *Asesor*.\n\n" +
-                        "Escribe *menú* para volver al inicio.");
-                }
-
-                // =========================================
-                // DEFAULT
-                // =========================================
-                else
-                {
-                    await SendTextMessage(
-                        from,
-                        "No logré identificar tu solicitud.\n\n" +
-                        "Puedes seleccionar una opción del menú principal:");
-                    
-                    await Task.Delay(600);
-                    await SendMainMenuButtons(from);
-                }
+                foreach (var message in ArrayProperty(value, "messages"))
+                    await ProcessMessage(message, cancellationToken);
             }
-            catch (Exception ex)
-            {
-                Console.WriteLine("Error procesando webhook:");
-                Console.WriteLine(ex.ToString());
-            }
-
-            return Ok();
+        }
+        catch (JsonException)
+        {
+            return BadRequest();
+        }
+        catch (HttpRequestException error)
+        {
+            log.LogWarning("Countrybreak request failed. HTTP status: {Status}", error.StatusCode);
+            return StatusCode(503);
         }
 
-        // =========================================
-        // INTENCIONES
-        // =========================================
-        private static bool IsMenuIntent(string message)
+        return Ok();
+    }
+
+    private async Task ProcessMessage(JsonElement message, CancellationToken cancellationToken)
+    {
+        if (!message.TryGetProperty("from", out var sender) ||
+            sender.GetString() is not { Length: > 0 } from ||
+            from != config["COUNTRYBREAK_TEST_NUMBER"] ||
+            !message.TryGetProperty("id", out var identifier) ||
+            identifier.GetString() is not { Length: > 0 } messageId)
+            return;
+
+        var text = message.TryGetProperty("text", out var body) && body.TryGetProperty("body", out var content)
+            ? content.GetString()?.Trim() : null;
+        var selectedRow = message.TryGetProperty("interactive", out var interactive) &&
+            interactive.TryGetProperty("list_reply", out var reply) && reply.TryGetProperty("id", out var row)
+            ? row.GetString() : null;
+        if (string.IsNullOrWhiteSpace(text) && selectedRow is null)
+            return;
+
+        await ConversationGate.WaitAsync(cancellationToken);
+        try
         {
-            return message.Contains("hola")
-                || message.Contains("buenos")
-                || message.Contains("buenas")
-                || message.Contains("menu")
-                || message.Contains("menú")
-                || message.Contains("inicio")
-                || message.Contains("opciones")
-                || message == "hi"
-                || message == "hello";
-        }
-
-        private static bool LooksLikeTireSize(string message)
-        {
-            var normalized = message
-                .Replace(" ", "")
-                .Replace("-", "")
-                .Replace("_", "")
-                .ToLower();
-
-            return normalized.Contains("/")
-                && normalized.Contains("r")
-                && normalized.Any(char.IsDigit);
-        }
-
-        // =========================================
-        // MENSAJE DE BIENVENIDA
-        // =========================================
-        private async Task SendWelcomeMessage(string to)
-        {
-            var text =
-                "👋 ¡Hola! Bienvenido a *Auto Tyre*.\n\n" +
-                "Soy tu asistente virtual y puedo ayudarte rápido con:\n\n" +
-                "🛞 *Cotizar llantas*\n" +
-                "🛟 *Auxilio vial*\n" +
-                "👨‍💼 *Hablar con un asesor*\n\n" +
-                "Selecciona una opción para continuar.";
-
-            await SendTextMessage(to, text);
-        }
-
-        // =========================================
-        // MENÚ PRINCIPAL CON 3 BOTONES DIRECTOS
-        // =========================================
-        private async Task SendMainMenuButtons(string to)
-        {
-            var payload = new
-            {
-                messaging_product = "whatsapp",
-                to,
-                type = "interactive",
-                interactive = new
-                {
-                    type = "button",
-                    header = new
-                    {
-                        type = "text",
-                        text = "Auto Tyre"
-                    },
-                    body = new
-                    {
-                        text =
-                            "¿Qué necesitas hacer hoy?\n\n" +
-                            "🛞 *Cotizar:* precios, medidas y disponibilidad.\n" +
-                            "🛟 *Auxilio vial:* apoyo por llanta ponchada o emergencia.\n" +
-                            "👨‍💼 *Asesor:* atención personalizada."
-                    },
-                    footer = new
-                    {
-                        text = "Selecciona una opción"
-                    },
-                    action = new
-                    {
-                        buttons = new[]
-                        {
-                            new
-                            {
-                                type = "reply",
-                                reply = new
-                                {
-                                    id = "cotizar",
-                                    title = "Cotizar"
-                                }
-                            },
-                            new
-                            {
-                                type = "reply",
-                                reply = new
-                                {
-                                    id = "auxilio_vial",
-                                    title = "Auxilio vial"
-                                }
-                            },
-                            new
-                            {
-                                type = "reply",
-                                reply = new
-                                {
-                                    id = "asesor",
-                                    title = "Asesor"
-                                }
-                            }
-                        }
-                    }
-                }
-            };
-
-            await SendPayload(payload, "Main menu buttons response");
-        }
-
-        // =========================================
-        // COTIZACIÓN DE LLANTAS
-        // =========================================
-        private async Task SendTireQuoteMenu(string to)
-        {
-            var text =
-                "🛞 *Cotización de llantas Auto Tyre*\n\n" +
-                "Para cotizar más rápido, envíame la medida de tu llanta.\n\n" +
-                "Ejemplos:\n" +
-                "• *205/55 R16*\n" +
-                "• *225/60 R17*\n" +
-                "• *265/70 R16*\n\n" +
-                "También puedes enviarme los datos de tu vehículo:\n\n" +
-                "🚗 Marca\n" +
-                "🚙 Modelo\n" +
-                "📅 Año\n\n" +
-                "Ejemplo:\n" +
-                "*Toyota Hilux 2021*\n\n" +
-                "Un asesor puede confirmar disponibilidad, precio final, instalación, envío y promociones vigentes.";
-
-            await SendTextMessage(to, text);
-
-            await Task.Delay(700);
-            await SendAdvisorCtaMessage(to);
-        }
-
-        private async Task SendTireSizeResponse(string to, string tireSize)
-        {
-            var text =
-                $"✅ Recibí la medida: *{tireSize.ToUpper()}*\n\n" +
-                "Para prepararte una cotización, por favor compárteme:\n\n" +
-                "1️⃣ Cantidad de llantas\n" +
-                "2️⃣ Ciudad o estado\n" +
-                "3️⃣ ¿Requieres instalación?\n\n" +
-                "Ejemplo:\n" +
-                "*4 llantas, CDMX, con instalación*\n\n" +
-                "Un asesor puede confirmar disponibilidad, precio final y promociones.";
-
-            await SendTextMessage(to, text);
-
-            await Task.Delay(700);
-            await SendAdvisorCtaMessage(to);
-        }
-
-        // =========================================
-        // AUXILIO VIAL
-        // =========================================
-        private async Task SendRoadAssistanceMessage(string to)
-        {
-            var text =
-                "🛟 *Auxilio vial Auto Tyre*\n\n" +
-                "Para apoyarte lo más rápido posible, envíanos estos datos:\n\n" +
-                "📍 Ubicación actual o referencia\n" +
-                "🛞 Tipo de problema\n" +
-                "🚗 Tipo de vehículo\n" +
-                "📞 Teléfono de contacto\n\n" +
-                "Ejemplo:\n" +
-                "*Estoy en Periférico Sur, llanta ponchada, camioneta SUV, 55...*\n\n" +
-                "Un asesor revisará la disponibilidad de apoyo en tu zona.";
-
-            await SendTextMessage(to, text);
-
-            await Task.Delay(700);
-            await SendAdvisorCtaMessage(to);
-        }
-
-        // =========================================
-        // CONTACTAR ASESOR - BOTÓN CTA URL
-        // =========================================
-        private async Task SendAdvisorCtaMessage(string to)
-        {
-            var advisorText =
-                "Hola, quiero hablar con un asesor de Auto Tyre.";
-
-            var advisorUrl =
-                $"https://wa.me/{ADVISOR_WHATSAPP_NUMBER}?text={Uri.EscapeDataString(advisorText)}";
-
-            var payload = new
-            {
-                messaging_product = "whatsapp",
-                recipient_type = "individual",
-                to,
-                type = "interactive",
-                interactive = new
-                {
-                    type = "cta_url",
-                    header = new
-                    {
-                        type = "text",
-                        text = "Asesor Auto Tyre"
-                    },
-                    body = new
-                    {
-                        text =
-                            "👨‍💼 *Atención personalizada Auto Tyre*\n\n" +
-                            "Un asesor puede apoyarte con:\n\n" +
-                            "🛞 Cotización de llantas\n" +
-                            "📍 Sucursal más cercana\n" +
-                            "🚚 Flotillas\n" +
-                            "🛟 Auxilio vial\n" +
-                            "🏁 Franquicias\n\n" +
-                            "Presiona el botón para abrir el chat directo con un asesor."
-                    },
-                    footer = new
-                    {
-                        text = "Respuesta por WhatsApp"
-                    },
-                    action = new
-                    {
-                        name = "cta_url",
-                        parameters = new
-                        {
-                            display_text = "Chatear con asesor",
-                            url = advisorUrl
-                        }
-                    }
-                }
-            };
-
-            await SendPayload(payload, "Advisor CTA URL response");
-        }
-
-        // =========================================
-        // ENVÍO DE TEXTO
-        // =========================================
-        private async Task SendTextMessage(string to, string text)
-        {
-            var payload = new
-            {
-                messaging_product = "whatsapp",
-                to,
-                type = "text",
-                text = new
-                {
-                    preview_url = false,
-                    body = text
-                }
-            };
-
-            await SendPayload(payload, "Text response");
-        }
-
-        // =========================================
-        // ENVÍO DE IMAGEN OPCIONAL
-        // =========================================
-        private async Task SendWelcomeImage(string to)
-        {
-            if (string.IsNullOrWhiteSpace(WELCOME_IMAGE_URL))
+            var processedKey = "countrybreak:message:" + messageId;
+            if (cache.TryGetValue(processedKey, out _))
                 return;
 
-            var payload = new
-            {
-                messaging_product = "whatsapp",
-                to,
-                type = "image",
-                image = new
-                {
-                    link = WELCOME_IMAGE_URL,
-                    caption =
-                        "👋 Bienvenido a *Auto Tyre*.\n\n" +
-                        "La red llantera más grande de México."
-                }
-            };
-
-            await SendPayload(payload, "Image response");
+            await Reply(from, text ?? "", selectedRow, cancellationToken);
+            cache.Set(processedKey, true, TimeSpan.FromHours(24));
         }
-
-        // =========================================
-        // MARCAR MENSAJE COMO LEÍDO
-        // =========================================
-        private async Task MarkMessageAsRead(string? messageId)
+        finally
         {
-            if (string.IsNullOrWhiteSpace(messageId))
-                return;
-
-            var payload = new
-            {
-                messaging_product = "whatsapp",
-                status = "read",
-                message_id = messageId
-            };
-
-            await SendPayload(payload, "Read response");
-        }
-
-        // =========================================
-        // MÉTODO GENERAL PARA ENVIAR PAYLOAD A META
-        // =========================================
-        private async Task SendPayload(object payload, string logName)
-        {
-            if (string.IsNullOrWhiteSpace(ACCESS_TOKEN))
-            {
-                Console.WriteLine("ERROR: WHATSAPP_TOKEN no está configurado.");
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(PHONE_NUMBER_ID))
-            {
-                Console.WriteLine("ERROR: WHATSAPP_PHONE_NUMBER_ID no está configurado.");
-                return;
-            }
-
-            using var client = new HttpClient();
-
-            client.DefaultRequestHeaders.Add(
-                "Authorization",
-                $"Bearer {ACCESS_TOKEN}");
-
-            var json = JsonConvert.SerializeObject(payload);
-
-            var content = new StringContent(
-                json,
-                Encoding.UTF8,
-                "application/json");
-
-            var url =
-                $"https://graph.facebook.com/{GRAPH_VERSION}/{PHONE_NUMBER_ID}/messages";
-
-            var response = await client.PostAsync(url, content);
-            var result = await response.Content.ReadAsStringAsync();
-
-            Console.WriteLine($"{logName}: {result}");
-
-            if (!response.IsSuccessStatusCode)
-            {
-                Console.WriteLine($"ERROR HTTP {(int)response.StatusCode}: {result}");
-            }
+            ConversationGate.Release();
         }
     }
+
+    private async Task Reply(string from, string text, string? selectedRow, CancellationToken cancellationToken)
+    {
+        var sessionKey = "countrybreak:survey:" + from;
+        var start = text.Equals("hola", StringComparison.OrdinalIgnoreCase) ||
+                    text.Equals("countrybreak", StringComparison.OrdinalIgnoreCase);
+        if (text.Equals("cancelar", StringComparison.OrdinalIgnoreCase))
+        {
+            await SendText(from, "Encuesta cancelada. Escribe hola para empezar de nuevo.", cancellationToken);
+            cache.Remove(sessionKey);
+            return;
+        }
+
+        if (start || !cache.TryGetValue<Conversation>(sessionKey, out var session) || session is null)
+        {
+            if (!TryGetSurveyUrl(out var surveyUrl))
+            {
+                session = new Conversation(null, DemoQuestions, false, false, []);
+                await SendDemoQuestion(from, session, cancellationToken);
+                cache.Set(sessionKey, session, TimeSpan.FromMinutes(30));
+                return;
+            }
+
+            using var client = clients.CreateClient();
+            var survey = await client.GetFromJsonAsync<Survey>(surveyUrl, cancellationToken);
+            if (survey?.Preguntas is not { Length: > 0 } questions ||
+                questions.Any(q => q.Opciones is not { Length: > 0 }) ||
+                survey.Campos?.Any(f => f.Obligatorio && f.Nombre != "comentarios") == true)
+            {
+                await SendText(from, "Esta encuesta no se puede contestar por el chat de prueba.", cancellationToken);
+                return;
+            }
+
+            session = new Conversation(surveyUrl, questions,
+                survey.Campos?.Any(f => f.Nombre == "comentarios") == true,
+                survey.Campos?.Any(f => f.Nombre == "comentarios" && f.Obligatorio) == true, []);
+            await SendText(from, "Demo de opiniones de GreenBird para Countrybreak.\n\n" + Prompt(session), cancellationToken);
+            cache.Set(sessionKey, session, TimeSpan.FromMinutes(30));
+            return;
+        }
+
+        if (session.Url is null)
+        {
+            var question = session.Questions[session.Answers.Length];
+            var selected = question.Opciones.FirstOrDefault(option => selectedRow == $"{question.Id}:{option.Id}");
+            if (selected is null)
+            {
+                await SendDemoQuestion(from, session, cancellationToken);
+                return;
+            }
+
+            session = session with { Answers = [..session.Answers, selected.Id] };
+            if (session.Answers.Length == session.Questions.Length)
+            {
+                await SendText(from, "¡Gracias por contestar la demo de Countrybreak! Escribe hola para volver a empezar.", cancellationToken);
+                cache.Remove(sessionKey);
+                return;
+            }
+
+            await SendDemoQuestion(from, session, cancellationToken);
+            cache.Set(sessionKey, session, TimeSpan.FromMinutes(30));
+            return;
+        }
+
+        if (session.Answers.Length < session.Questions.Length)
+        {
+            var question = session.Questions[session.Answers.Length];
+            if (!int.TryParse(text, out var choice) || choice < 1 || choice > question.Opciones.Length)
+            {
+                await SendText(from, "Responde con uno de los números de la lista.\n\n" + Prompt(session), cancellationToken);
+                return;
+            }
+
+            session = session with { Answers = [..session.Answers, question.Opciones[choice - 1].Id] };
+            if (session.Answers.Length < session.Questions.Length || session.HasComments)
+            {
+                await SendText(from, Prompt(session), cancellationToken);
+                cache.Set(sessionKey, session, TimeSpan.FromMinutes(30));
+                return;
+            }
+        }
+
+        var comment = session.HasComments && !text.Equals("omitir", StringComparison.OrdinalIgnoreCase) ? text : null;
+        if ((session.RequiresComments && comment is null) || comment?.Length > 500)
+        {
+            await SendText(from, "Escribe un comentario de hasta 500 caracteres.", cancellationToken);
+            return;
+        }
+
+        var selections = session.Questions.Select((question, index) => (question.Id, Option: session.Answers[index]))
+            .ToDictionary(answer => answer.Id, answer => answer.Option);
+        using var submissionClient = clients.CreateClient();
+        using var response = await submissionClient.PostAsJsonAsync(session.Url,
+            new { selecciones = selections, comentarios = comment }, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        cache.Remove(sessionKey);
+        try
+        {
+            await SendText(from, "Gracias. Tu opinión de prueba quedó registrada en GreenBird.", cancellationToken);
+        }
+        catch (HttpRequestException error)
+        {
+            log.LogWarning("Opinion saved; confirmation failed. HTTP status: {Status}", error.StatusCode);
+        }
+    }
+
+    private bool TryGetSurveyUrl(out Uri url)
+    {
+        if (Uri.TryCreate(config["GREENBIRD_BASE_URL"], UriKind.Absolute, out var root) &&
+            root.Scheme == Uri.UriSchemeHttps &&
+            Guid.TryParse(config["GREENBIRD_COUNTRYBREAK_SURVEY_ID"], out var surveyId))
+        {
+            url = new Uri(root, $"/api/encuestas/{surveyId}");
+            return true;
+        }
+
+        url = null!;
+        return false;
+    }
+
+    private static string Prompt(Conversation session)
+    {
+        var index = session.Answers.Length;
+        if (index == session.Questions.Length)
+            return session.RequiresComments ? "Cuéntanos qué podemos mejorar." :
+                "Cuéntanos qué podemos mejorar o escribe omitir.";
+
+        var question = session.Questions[index];
+        var options = question.Opciones.Select((option, i) => $"{i + 1}. {option.Texto}");
+        return question.Texto + "\n" + string.Join("\n", options);
+    }
+
+    private Task SendDemoQuestion(string recipient, Conversation session, CancellationToken cancellationToken)
+    {
+        var index = session.Answers.Length;
+        var question = session.Questions[index];
+        var rows = question.Opciones.Select(option => new
+        {
+            id = $"{question.Id}:{option.Id}",
+            title = option.Texto
+        }).ToArray();
+
+        return Send(new
+        {
+            messaging_product = "whatsapp", to = recipient, type = "interactive",
+            interactive = new
+            {
+                type = "list",
+                header = new { type = "text", text = "Countrybreak · Demo" },
+                body = new { text = $"Pregunta {index + 1} de {session.Questions.Length}\n{question.Texto}" },
+                action = new
+                {
+                    button = "Elegir respuesta",
+                    sections = new[] { new { title = "Califica el servicio", rows } }
+                }
+            }
+        }, cancellationToken);
+    }
+
+    private Task SendText(string recipient, string text, CancellationToken cancellationToken) =>
+        Send(new { messaging_product = "whatsapp", to = recipient, type = "text", text = new { body = text } },
+            cancellationToken);
+
+    private async Task Send(object payload, CancellationToken cancellationToken)
+    {
+        var accessToken = config["WHATSAPP_TOKEN"];
+        var phoneId = config["WHATSAPP_PHONE_NUMBER_ID"];
+        if (string.IsNullOrWhiteSpace(accessToken) || string.IsNullOrWhiteSpace(phoneId))
+            throw new HttpRequestException("WhatsApp credentials are missing.");
+
+        using var client = clients.CreateClient();
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        using var result = await client.PostAsJsonAsync($"https://graph.facebook.com/v25.0/{phoneId}/messages",
+            payload, cancellationToken);
+        result.EnsureSuccessStatusCode();
+    }
+
+    private bool ValidSignature(byte[] payload)
+    {
+        var secret = config["WHATSAPP_APP_SECRET"];
+        var signature = Request.Headers["X-Hub-Signature-256"].ToString();
+        if (string.IsNullOrWhiteSpace(secret) || !signature.StartsWith("sha256=", StringComparison.Ordinal))
+            return false;
+
+        try
+        {
+            var provided = Convert.FromHexString(signature["sha256=".Length..]);
+            var expected = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), payload);
+            return CryptographicOperations.FixedTimeEquals(provided, expected);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
+
+    private static IEnumerable<JsonElement> ArrayProperty(JsonElement element, string name) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var array) &&
+        array.ValueKind == JsonValueKind.Array ? array.EnumerateArray() : [];
+
+    private sealed record Survey(Question[] Preguntas, Field[]? Campos);
+    private sealed record Question(string Id, string Texto, Option[] Opciones);
+    private sealed record Option(string Id, string Texto);
+    private sealed record Field(string Nombre, bool Obligatorio);
+    private sealed record Conversation(Uri? Url, Question[] Questions, bool HasComments, bool RequiresComments, string[] Answers);
 }
